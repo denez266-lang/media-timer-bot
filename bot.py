@@ -50,6 +50,14 @@ def restore_db():
 
 restore_db()
 store = Store(DB_PATH)
+
+
+def ensure_bulk_table():
+    """Message ids of the videos posted to the bot channel, kept so they can all be deleted later."""
+    store.q("CREATE TABLE IF NOT EXISTS bulk_posts(chat INTEGER, mid INTEGER, ts REAL, PRIMARY KEY(chat, mid))")
+
+
+ensure_bulk_table()
 store.freeze_links()
 for c in SEED_CHANNELS:
     store.add_channel(c if c.startswith("@") else "@" + c)
@@ -733,6 +741,195 @@ async def pub_buttons(update: Update, ctx, parts):
         return
 
 
+# ---------------- bot channel: publish every stored video, delete all on command ----------------
+def bulk_save(chat, ids):
+    now = time.time()
+    for m in ids:
+        store.q("INSERT OR IGNORE INTO bulk_posts(chat,mid,ts) VALUES(?,?,?)", (chat, m, now))
+
+
+def bulk_count():
+    return store.q("SELECT COUNT(*) FROM bulk_posts", one=True)[0]
+
+
+def bulk_rows():
+    return store.q("SELECT chat,mid FROM bulk_posts ORDER BY chat,mid", many=True)
+
+
+def bulk_forget(chat, ids):
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        store.q("DELETE FROM bulk_posts WHERE chat=? AND mid IN (%s)" % ",".join("?" * len(chunk)), (chat, *chunk))
+
+
+def all_videos():
+    """Every distinct video stored in the links, oldest link first, same file once."""
+    seen, out = set(), []
+    for (raw,) in store.q("SELECT items FROM links ORDER BY seq, created", many=True):
+        try:
+            items = json.loads(raw or "[]")
+        except Exception:
+            continue
+        for it in items or []:
+            if it.get("t") == "video" and it.get("f") and it["f"] not in seen:
+                seen.add(it["f"])
+                out.append(it["f"])
+    return out
+
+
+async def bulk_buttons(update: Update, ctx, parts):
+    q = update.callback_query
+    act = parts[1]
+    if act == "blkchan":
+        ctx.user_data["blk_set"] = True
+        ctx.user_data["await"] = "pchan"
+        await q.message.reply_text("أضف البوت أدمن بالقناة (صلاحية نشر الرسائل وصلاحية حذف الرسائل)، وبعدها أرسل هنا @يوزر القناة، أو حوّل رسالة منها.\n(/cancel للإلغاء)")
+        return
+    if act == "blkdelall":
+        n = bulk_count()
+        if not n:
+            await q.message.reply_text("ما كو منشورات محفوظة.")
+            return
+        await q.message.reply_text(f"متأكد أحذف {n} رسالة من القناة؟ ما يرجع شي بعد الحذف.",
+                                   reply_markup=M([[B("✅ احذف الكل", callback_data="n:blkyes")],
+                                                   [B("❌ إلغاء", callback_data="n:blkno")]]))
+        return
+    if act == "blkno":
+        await q.message.reply_text("ما حذفت شي.")
+        return
+    if act == "blkyes":
+        if ctx.application.bot_data.get("bulk_running"):
+            await q.message.reply_text("فيه عملية شغالة هسه، انتظر تخلص.")
+            return
+        ctx.application.bot_data["bulk_running"] = True
+        prog = await q.message.reply_text("⏳ جاري الحذف...")
+        asyncio.create_task(bulk_delete(ctx.application, prog, update.effective_user.id))
+        return
+    if act != "blkgo":
+        return
+    vids = all_videos()
+    if not vids:
+        await q.message.reply_text("ما كو فيديوهات مخزونة بالروابط.")
+        return
+    ref = store.get("post_chan")
+    if not ref:
+        ctx.user_data["blk_set"] = True
+        ctx.user_data["await"] = "pchan"
+        await q.message.reply_text("حدد القناة أول: أضف البوت أدمن بالقناة، وبعدها أرسل @يوزرها أو حوّل رسالة منها.\n(/cancel للإلغاء)")
+        return
+    if ctx.application.bot_data.get("bulk_running"):
+        await q.message.reply_text("فيه عملية شغالة هسه، انتظر تخلص.")
+        return
+    chat = int(ref) if str(ref).lstrip("-").isdigit() else ref
+    try:
+        me = await ctx.bot.get_chat_member(chat, ctx.bot.id)
+        ok = me.status in ("administrator", "creator") and (getattr(me, "can_post_messages", True) is not False)
+    except Exception as e:
+        await q.message.reply_text("ما كدرت أوصل للقناة: " + str(e)[:120])
+        return
+    if not ok:
+        await q.message.reply_text("البوت مو أدمن بالقناة أو ما عنده صلاحية نشر الرسائل. عدّل صلاحياته وجرب مرة ثانية.")
+        return
+    ctx.application.bot_data["bulk_running"] = True
+    prog = await q.message.reply_text(f"⏳ جاري النشر: 0 من {len(vids)} ...")
+    asyncio.create_task(bulk_publish(ctx.application, chat, vids, prog, update.effective_user.id))
+
+
+async def bulk_publish(app, chat, vids, prog, admin_id):
+    bot = app.bot
+    total = len(vids)
+    ok_n, fail = 0, 0
+    try:
+        for i in range(0, total, 10):
+            chunk = vids[i:i + 10]
+            ids = []
+            try:
+                res = await bot.send_media_group(chat, [InputMediaVideo(f) for f in chunk])
+                ids = [m.message_id for m in res]
+                ok_n += len(chunk)
+            except TelegramError as e:
+                logging.warning("bulk album failed, sending one by one: %s", e)
+                for f in chunk:
+                    try:
+                        m = await bot.send_video(chat, f)
+                        ids.append(m.message_id)
+                        ok_n += 1
+                    except TelegramError as e2:
+                        logging.warning("bulk single failed: %s", e2)
+                        fail += 1
+                    await asyncio.sleep(1)
+            if ids:
+                bulk_save(chat, ids)  # saved before moving on, so a restart keeps what was posted
+            try:
+                await prog.edit_text(f"⏳ جاري النشر: {min(i + 10, total)} من {total} ...")
+            except TelegramError:
+                pass
+            await asyncio.sleep(2)
+        store.log("bulk_post", admin_id, f"{ok_n}/{total}")
+        msg = f"✅ تم النشر: {ok_n} فيديو" + (f"، فشل {fail}" if fail else "") + ".\nالمنشورات تبقى بالقناة، وتنحذف من «🗑 حذف كل المنشورات»."
+        try:
+            await prog.edit_text(msg)
+        except TelegramError:
+            pass
+    except Exception as e:
+        logging.warning("bulk publish crashed: %s", e)
+        try:
+            await prog.edit_text("⚠️ توقف النشر: " + str(e)[:150])
+        except TelegramError:
+            pass
+    finally:
+        app.bot_data["bulk_running"] = False
+
+
+async def bulk_delete(app, prog, admin_id):
+    bot = app.bot
+    rows = bulk_rows()
+    total = len(rows)
+    by_chat = {}
+    for chat, mid in rows:
+        by_chat.setdefault(chat, []).append(mid)
+    ok_n, fail = 0, 0
+    try:
+        for chat, ids in by_chat.items():
+            for i in range(0, len(ids), 100):
+                chunk = ids[i:i + 100]
+                try:
+                    await bot.delete_messages(chat, chunk)
+                    bulk_forget(chat, chunk)
+                    ok_n += len(chunk)
+                except TelegramError as e:
+                    logging.warning("bulk delete chunk failed, one by one: %s", e)
+                    for mid in chunk:
+                        try:
+                            await bot.delete_message(chat, mid)
+                            bulk_forget(chat, [mid])
+                            ok_n += 1
+                        except TelegramError as e2:
+                            logging.warning("bulk delete failed: %s", e2)
+                            fail += 1
+                        await asyncio.sleep(0.5)
+                try:
+                    await prog.edit_text(f"⏳ جاري الحذف: {ok_n + fail} من {total} ...")
+                except TelegramError:
+                    pass
+        store.log("bulk_del", admin_id, f"{ok_n}/{fail}")
+        msg = f"🗑 انحذف {ok_n} رسالة من القناة."
+        if fail:
+            msg += f"\n⚠️ {fail} ما انحذفت (يمكن قديمة أو البوت ما عنده صلاحية حذف). امسحها يدوياً من التطبيق."
+        try:
+            await prog.edit_text(msg)
+        except TelegramError:
+            pass
+    except Exception as e:
+        logging.warning("bulk delete crashed: %s", e)
+        try:
+            await prog.edit_text("⚠️ توقف الحذف: " + str(e)[:150])
+        except TelegramError:
+            pass
+    finally:
+        app.bot_data["bulk_running"] = False
+
+
 # ---------------- auto replies to channel posts ----------------
 def _j(key, default):
     try:
@@ -1100,9 +1297,19 @@ async def pub_input(update: Update, ctx, key):
             return True
         store.set("post_chan", str(ch.id))
         store.set("post_chan_name", ch.title or str(ch.id))
-        await m.reply_text(f"✅ قناة النشر: {ch.title}")
+        note = ""
+        try:
+            if me.status != "creator" and not getattr(me, "can_delete_messages", False):
+                note = "\n⚠️ فعّل للبوت صلاحية «حذف الرسائل» بالقناة، وإلا ما أقدر أحذف المنشورات من تگول."
+        except Exception:
+            pass
+        await m.reply_text(f"✅ قناة النشر: {ch.title}" + note)
         if pub and pub.pop("need_chan", None):
             await _pub_ask_media(m)
+            return True
+        if ctx.user_data.pop("blk_set", None):
+            t, mk = screen("chan", ctx)
+            await m.reply_text(t, reply_markup=mk)
         return True
     if key == "ptop" and pub:
         fl = _first_line(m.text or "", [e.to_dict() for e in (m.entities or [])])
@@ -1189,6 +1396,9 @@ async def link_buttons(update: Update, ctx, parts):
         return
     if parts[1] in ("pub", "pubdone", "pubgo", "pubcancel", "pchan", "pubcap2", "pcapset", "pubgoplain", "pubdel", "pubkeep", "pubskip"):
         await pub_buttons(update, ctx, parts)
+        return
+    if parts[1] in ("blkchan", "blkgo", "blkdelall", "blkyes", "blkno"):
+        await bulk_buttons(update, ctx, parts)
         return
     q = update.callback_query
     act = parts[1]
@@ -1521,7 +1731,7 @@ def screen(name, ctx):
             [B("🔗 الروابط والمحتوى", callback_data="a:links")],
             [B("📢 الإذاعة", callback_data="a:comm"), B("👥 المستخدمون", callback_data="a:users")],
             [B("🔐 الاشتراك الإجباري", callback_data="a:sub"), B("💾 النسخ الاحتياطي", callback_data="a:backup")],
-            [B("🟢 نشاط الآن", callback_data="n:live")],
+            [B("📺 قناة البوت", callback_data="a:chan"), B("🟢 نشاط الآن", callback_data="n:live")],
             [B("⚙️ الإعدادات", callback_data="a:settings"), B("🛠 النظام والدعم", callback_data="a:sys")],
         ]
         return f"🎛 لوحة الأدمن\n\n🔗 {nl} رابط  |  👥 {nu} مستخدم", M(rows)
@@ -1537,7 +1747,6 @@ def screen(name, ctx):
              B(f"🔔 إشعار الدخول {tick(s.on('notify_join'))}", callback_data="a:joinnotice")],
             [B("🔗 قيم الروابط الجديدة", callback_data="a:set_new")],
             [B("💬 الرسائل والأزرار", callback_data="a:set_msg")],
-            [B("📣 النشر في القناة", callback_data="a:set_pub")],
             back()])
     if name == "set_new":
         return "🔗 قيم الروابط الجديدة\n\nهذي قيم أولية للروابط الجديدة فقط. تتنسخ لكل رابط عند إنشائه، وتغييرها ما يغيّر الروابط الموجودة. كل رابط يتعدل لحاله من 🔗 الروابط.", M([
@@ -1559,6 +1768,23 @@ def screen(name, ctx):
             [B("✏️ وصف النشر الثابت" + (" ✅" if s.get("pub_cap") else ""), callback_data="n:pcapset")],
             [B("💬 ردود تلقائية على المنشورات" + (" ✅" if s.on("rp_on") else ""), callback_data="n:rp")],
             back("settings")])
+    if name == "chan":
+        vs = all_videos()
+        saved = bulk_count()
+        rows = [
+            [B(f"📣 القناة: {(s.get('post_chan_name') or 'غير محددة')[:28]}", callback_data="n:blkchan")],
+            [B(f"🚀 نشر كل الفيديوهات ({len(vs)})", callback_data="n:blkgo")],
+        ]
+        if saved:
+            rows.append([B(f"🗑 حذف كل المنشورات ({saved})", callback_data="n:blkdelall")])
+        rows += [[B("✏️ وصف النشر الثابت" + (" ✅" if s.get("pub_cap") else ""), callback_data="n:pcapset"),
+                  B("💬 ردود تلقائية" + (" ✅" if s.on("rp_on") else ""), callback_data="n:rp")],
+                 back()]
+        return ("📺 قناة البوت\n\n"
+                f"🎬 فيديوهات مخزونة بالروابط: {len(vs)}\n"
+                f"📥 منشورات محفوظة للحذف: {saved}\n\n"
+                "النشر ينزل ألبومات، 10 فيديوهات بكل ألبوم، بلا وصف، وتبقى بالقناة.\n"
+                "الحذف بس لما تضغطه، ويشمل كل المنشورات المحفوظة.", M(rows))
     if name == "users":
         return "👥 المستخدمون\n\nإدارة المستخدمين والأدمنية", M([
             [B("📊 الإحصائيات", callback_data="a:stats"), B("👤 المسؤولون", callback_data="a:admins")],
@@ -1854,6 +2080,7 @@ async def admin_buttons(update: Update, ctx):
         try:
             await send_backup(ctx.application, "manual")  # safety copy of the current data first
             await asyncio.to_thread(store.restore_from, p)
+            ensure_bulk_table()
             os.remove(p)
             await q.message.reply_text("✅ تم الاسترجاع. (أرسلت نسخة من البيانات السابقة قبلها للاحتياط.)")
         except Exception as e:
