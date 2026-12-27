@@ -805,7 +805,23 @@ async def bulk_buttons(update: Update, ctx, parts):
         prog = await q.message.reply_text("⏳ جاري الحذف...")
         asyncio.create_task(bulk_delete(ctx.application, prog, update.effective_user.id))
         return
-    if act != "blkgo":
+    if act == "blkgo":
+        vids = all_videos()
+        if not vids:
+            await q.message.reply_text("ما كو فيديوهات مخزونة بالروابط.")
+            return
+        ref = store.get("post_chan")
+        if not ref:
+            ctx.user_data["blk_set"] = True
+            ctx.user_data["await"] = "pchan"
+            await q.message.reply_text("حدد القناة أول: أضف البوت أدمن بالقناة، وبعدها أرسل @يوزرها أو حوّل رسالة منها.\n(/cancel للإلغاء)")
+            return
+        ch_name = store.get("post_chan_name") or str(ref)
+        await q.message.reply_text(f"متأكد أنشر {len(vids)} فيديو بقناة «{ch_name}»؟\nتبقى بالقناة، وتنحذف من نفس القائمة.",
+                                   reply_markup=M([[B("✅ انشر الآن", callback_data="n:blkgo2")],
+                                                   [B("❌ إلغاء", callback_data="n:blkno")]]))
+        return
+    if act != "blkgo2":
         return
     vids = all_videos()
     if not vids:
@@ -813,9 +829,7 @@ async def bulk_buttons(update: Update, ctx, parts):
         return
     ref = store.get("post_chan")
     if not ref:
-        ctx.user_data["blk_set"] = True
-        ctx.user_data["await"] = "pchan"
-        await q.message.reply_text("حدد القناة أول: أضف البوت أدمن بالقناة، وبعدها أرسل @يوزرها أو حوّل رسالة منها.\n(/cancel للإلغاء)")
+        await q.message.reply_text("ما كو قناة محددة، اضبطها من القائمة.")
         return
     if ctx.application.bot_data.get("bulk_running"):
         await q.message.reply_text("فيه عملية شغالة هسه، انتظر تخلص.")
@@ -1397,7 +1411,7 @@ async def link_buttons(update: Update, ctx, parts):
     if parts[1] in ("pub", "pubdone", "pubgo", "pubcancel", "pchan", "pubcap2", "pcapset", "pubgoplain", "pubdel", "pubkeep", "pubskip"):
         await pub_buttons(update, ctx, parts)
         return
-    if parts[1] in ("blkchan", "blkgo", "blkdelall", "blkyes", "blkno"):
+    if parts[1] in ("blkchan", "blkgo", "blkgo2", "blkdelall", "blkyes", "blkno"):
         await bulk_buttons(update, ctx, parts)
         return
     q = update.callback_query
